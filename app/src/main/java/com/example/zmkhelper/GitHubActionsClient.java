@@ -5,6 +5,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -19,6 +20,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 
@@ -99,10 +101,11 @@ public final class GitHubActionsClient {
         List<FirmwareFile> extracted;
         try {
             extracted = extractFirmwareFiles(zip, cacheDir, build);
-        } catch (IOException error) {
+        } catch (ZipException | EOFException error) {
             // Drop a truncated archive so that the next attempt downloads it again.
             zip.delete();
-            throw error;
+            throw new IOException("The downloaded artifact was incomplete or damaged and has been removed. "
+                    + "Select it again to download a new copy.", error);
         }
         if (extracted.isEmpty()) {
             throw new IOException("Artifact did not contain .uf2, .bin, or .hex firmware");

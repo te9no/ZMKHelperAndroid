@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.te9no.zmkhelper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.2.1-alpha.2"
+        versionCode = 8
+        versionName = "0.2.1-alpha.3"
     }
 
     signingConfigs {
