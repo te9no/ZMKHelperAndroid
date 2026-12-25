@@ -20,14 +20,17 @@ export function oauthAvailable(): boolean {
   return Boolean(PROXY);
 }
 
-export async function deviceLogin(onCode: (code: string, url: string) => Promise<void>): Promise<string> {
+export async function deviceLogin(
+  onCode: (code: string, url: string) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<string> {
   if (!PROXY) throw new Error("OAuth proxyが未設定です。設定メニューからGitHub tokenを入力してください");
   const code = await post<DeviceCode>("/device/code", { client_id: CLIENT_ID, scope: "repo" });
   await onCode(code.user_code, code.verification_uri);
   let interval = Math.max(1, code.interval || 5);
   const expiresAt = Date.now() + code.expires_in * 1000;
   while (Date.now() < expiresAt) {
-    await new Promise((resolve) => setTimeout(resolve, interval * 1000));
+    await wait(interval * 1000, signal);
     const result = await post<TokenResponse>("/access_token", {
       client_id: CLIENT_ID,
       device_code: code.device_code,
@@ -42,6 +45,21 @@ export async function deviceLogin(onCode: (code: string, url: string) => Promise
     throw new Error(result.error_description || result.error || "GitHub loginに失敗しました");
   }
   throw new Error("GitHub login codeの有効期限が切れました");
+}
+
+function wait(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(new Error("GitHubログインをキャンセルしました。"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, milliseconds);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true });
+  });
 }
 
 async function post<T>(path: string, body: Record<string, string>): Promise<T> {

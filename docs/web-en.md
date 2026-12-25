@@ -49,7 +49,8 @@ If the OAuth proxy is unavailable, enter a fine-grained personal access token in
 
 ## Cache behavior
 
-- Build metadata is reused for 30 minutes.
+- Build metadata is fetched from GitHub on every load. The previously saved list is shown only when that fails.
+- Up to 20 of the newest artifacts are kept. Signing out also deletes the saved build lists and artifacts.
 - Downloaded artifact ZIP files are stored in IndexedDB.
 - Clearing the site's browser data also removes the cache and token.
 - Loading another artifact or refreshing data from GitHub still requires network access.

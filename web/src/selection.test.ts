@@ -15,8 +15,10 @@ it("preserves the selected artifact and downloadable UF2 after a failed switch",
   localStorage.setItem("repo", "demo/keyboard");
   const bytes = new Uint8Array([0x55, 0x46, 0x32, 0x00, 0xff]);
   const blob = new Blob([bytes], { type: "text/plain" });
-  vi.mocked(getArtifact).mockResolvedValueOnce(blob).mockRejectedValueOnce(new Error("offline"));
-  vi.mocked(extractFirmware).mockResolvedValue([{ name: "left.uf2", path: "left.uf2", blob, source: "Left" }]);
+  vi.mocked(getArtifact).mockResolvedValue(blob);
+  vi.mocked(extractFirmware)
+    .mockResolvedValueOnce([{ name: "left.uf2", path: "left.uf2", blob, source: "Left" }])
+    .mockRejectedValueOnce(new Error("offline"));
   await import("./main");
   const click = (selector: string) => document.querySelector<HTMLButtonElement>(selector)!.click();
   click('[data-artifact="1"]');

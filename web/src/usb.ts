@@ -46,16 +46,28 @@ export class CdcConsole {
   private inputEndpoint = -1;
   private reading = false;
 
+  /** Called when the device goes away by itself, not when disconnect() is used. */
+  onClose?: () => void;
+
+  get connected(): boolean {
+    return this.reading;
+  }
+
   async connect(baudRate: number, onData: (text: string) => void): Promise<string> {
     const api = usbApi();
     if (!api) throw new Error("このブラウザはWebUSBに対応していません。Android Chromeを使用してください");
     const device = await api.requestDevice({ filters: [] });
-    await this.openCdc(device);
-    await this.setLineCoding(baudRate);
-    await this.setControlLineState(true, true);
-    this.device = device;
+    await this.disconnect();
+    try {
+      await this.openCdc(device);
+      await this.setLineCoding(baudRate);
+      await this.setControlLineState(true, true);
+    } catch (error) {
+      await this.release(device);
+      throw error;
+    }
     this.reading = true;
-    void this.readLoop(onData);
+    void this.readLoop(device, onData);
     return device.productName || `${hex(device.vendorId)}:${hex(device.productId)}`;
   }
 
@@ -63,9 +75,9 @@ export class CdcConsole {
     const api = usbApi();
     if (!api) throw new Error("このブラウザはWebUSBに対応していません。Android Chromeを使用してください");
     const device = await api.requestDevice({ filters: [] });
-    await this.openCdc(device);
-    this.device = device;
+    await this.disconnect();
     try {
+      await this.openCdc(device);
       await this.setLineCoding(1200);
       await this.setControlLineState(true, false);
       await delay(250);
@@ -73,15 +85,18 @@ export class CdcConsole {
       await delay(250);
       return device.productName || `${hex(device.vendorId)}:${hex(device.productId)}`;
     } finally {
-      await this.disconnect();
+      await this.release(device);
     }
   }
 
   async disconnect(): Promise<void> {
     this.reading = false;
-    const device = this.device;
-    this.device = undefined;
-    if (device?.opened) await device.close().catch(() => undefined);
+    if (this.device) await this.release(this.device);
+  }
+
+  private async release(device: UsbDeviceLike): Promise<void> {
+    if (this.device === device) this.device = undefined;
+    if (device.opened) await device.close().catch(() => undefined);
   }
 
   private async openCdc(device: UsbDeviceLike): Promise<void> {
@@ -91,7 +106,6 @@ export class CdcConsole {
     const communication = interfaces.find((entry) => entry.alternates.some((alternate) => alternate.interfaceClass === 0x02));
     const data = interfaces.find((entry) => entry.alternates.some((alternate) => alternate.interfaceClass === 0x0a));
     if (!communication || !data) {
-      await device.close();
       throw new Error("選択したUSB deviceにCDC ACM interfaceがありません");
     }
     const communicationAlternate = communication.alternates.find((alternate) => alternate.interfaceClass === 0x02)!;
@@ -106,7 +120,6 @@ export class CdcConsole {
     }
     const input = dataAlternate.endpoints.find((endpoint) => endpoint.direction === "in" && endpoint.type === "bulk");
     if (!input) {
-      await device.close();
       throw new Error("CDC data interfaceにbulk IN endpointがありません");
     }
     this.device = device;
@@ -139,20 +152,25 @@ export class CdcConsole {
     });
   }
 
-  private async readLoop(onData: (text: string) => void): Promise<void> {
+  private async readLoop(device: UsbDeviceLike, onData: (text: string) => void): Promise<void> {
     const decoder = new TextDecoder();
-    while (this.reading && this.device?.opened) {
+    // A reconnect replaces this.device, so an old loop must not touch the new connection.
+    const active = () => this.reading && this.device === device;
+    while (active() && device.opened) {
       try {
-        const result = await this.device.transferIn(this.inputEndpoint, 256);
+        const result = await device.transferIn(this.inputEndpoint, 256);
         if (result.data?.byteLength) {
           onData(decoder.decode(new Uint8Array(result.data.buffer, result.data.byteOffset, result.data.byteLength), { stream: true }));
         }
       } catch (error) {
-        if (this.reading) onData(`\n[USB disconnected: ${error instanceof Error ? error.message : String(error)}]\n`);
+        if (active()) onData(`\n[USB disconnected: ${error instanceof Error ? error.message : String(error)}]\n`);
         break;
       }
     }
+    if (!active()) return;
     this.reading = false;
+    await this.release(device);
+    this.onClose?.();
   }
 }
 

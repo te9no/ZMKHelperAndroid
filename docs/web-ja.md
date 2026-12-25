@@ -49,7 +49,8 @@ OAuth proxy未設定時はfine-grained personal access tokenをメニューか�
 
 ## キャッシュ
 
-- build一覧は30分間再利用します。
+- build一覧は読み込むたびにGitHubから取得します。取得できないときだけ、前回保存した一覧を表示します。
+- 保存するartifactは新しい20件までです。ログアウトするとbuild一覧とartifactも削除します。
 - 一度取得したartifact ZIPはブラウザのIndexedDBへ保存します。
 - ブラウザのサイトデータを削除するとキャッシュとtokenも削除されます。
 - キャッシュ済みartifactでも、別のartifactを取得する場合やGitHub側を再読込する場合は通信が発生します。

@@ -1,4 +1,4 @@
-const CACHE = "zmk-helper-web-v1";
+const CACHE = "zmk-helper-web-v2";
 const SHELL = ["./", "./index.html", "./manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -18,9 +18,19 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        if (response.ok) caches.open(CACHE).then((cache) => cache.put(event.request, response.clone()));
+        if (response.ok) {
+          // Clone before the page starts reading the body; cloning later throws.
+          const copy = response.clone();
+          event.waitUntil(caches.open(CACHE).then((cache) => cache.put(event.request, copy)));
+        }
         return response;
       })
-      .catch(() => caches.match(event.request).then((cached) => cached || caches.match("./index.html"))),
+      .catch(async () => {
+        const cached = await caches.match(event.request);
+        if (cached) return cached;
+        // Only page loads may fall back to the shell; HTML must never stand in for a script or image.
+        if (event.request.mode === "navigate") return (await caches.match("./index.html")) || Response.error();
+        return Response.error();
+      }),
   );
 });

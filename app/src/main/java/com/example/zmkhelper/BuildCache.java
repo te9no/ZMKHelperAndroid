@@ -50,6 +50,8 @@ public final class BuildCache {
     private static File cacheFile(File cacheDir, RepoConfig config, String branch) {
         String key = config.owner + "-" + config.repo + "-" + (branch == null ? "" : branch.trim());
         key = key.replaceAll("[^A-Za-z0-9._-]", "_");
-        return new File(cacheDir, "builds-" + key + ".json");
+        // The readable part can be the same for different repositories, such as a-b/c and a/b-c.
+        String exact = config.owner + "/" + config.repo + ":" + (branch == null ? "" : branch.trim());
+        return new File(cacheDir, "builds-" + key + "-" + Integer.toHexString(exact.hashCode()) + ".json");
     }
 }

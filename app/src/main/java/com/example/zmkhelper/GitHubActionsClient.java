@@ -13,11 +13,13 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 
 public final class GitHubActionsClient {
@@ -94,7 +96,14 @@ public final class GitHubActionsClient {
             }
             downloadToFile(config, API + "/repos/" + config.owner + "/" + config.repo + "/actions/artifacts/" + build.artifactId + "/zip", zip);
         }
-        List<FirmwareFile> extracted = extractFirmwareFiles(zip, cacheDir, build);
+        List<FirmwareFile> extracted;
+        try {
+            extracted = extractFirmwareFiles(zip, cacheDir, build);
+        } catch (IOException error) {
+            // Drop a truncated archive so that the next attempt downloads it again.
+            zip.delete();
+            throw error;
+        }
         if (extracted.isEmpty()) {
             throw new IOException("Artifact did not contain .uf2, .bin, or .hex firmware");
         }
@@ -160,12 +169,24 @@ public final class GitHubActionsClient {
             }
             throw new IOException("Artifact download failed: HTTP " + code + " " + body);
         }
-        try (InputStream in = new BufferedInputStream(conn.getInputStream()); FileOutputStream file = new FileOutputStream(out)) {
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = in.read(buffer)) != -1) {
-                file.write(buffer, 0, read);
+        // Only a finished download may appear under the final name; the cache trusts that name.
+        File temporary = new File(out.getAbsolutePath() + ".part");
+        try {
+            try (InputStream in = new BufferedInputStream(conn.getInputStream()); FileOutputStream file = new FileOutputStream(temporary)) {
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    file.write(buffer, 0, read);
+                }
             }
+            if (out.exists() && !out.delete()) {
+                throw new IOException("Could not replace the cached artifact");
+            }
+            if (!temporary.renameTo(out)) {
+                throw new IOException("Could not finish saving the artifact");
+            }
+        } finally {
+            temporary.delete();
         }
     }
 
@@ -186,11 +207,34 @@ public final class GitHubActionsClient {
     }
 
     private List<FirmwareFile> extractFirmwareFiles(File zip, File cacheDir, FirmwareBuild build) throws IOException {
-        File outDir = new File(cacheDir, "firmware-" + build.artifactId);
-        if (!outDir.exists() && !outDir.mkdirs()) {
+        // Opening the archive checks its directory, which a truncated download does not have.
+        new ZipFile(zip).close();
+        File outDir = extractedDirectory(cacheDir, build.artifactId);
+        File temporary = new File(outDir.getAbsolutePath() + ".part");
+        deleteDirectory(temporary);
+        if (!temporary.mkdirs()) {
             throw new IOException("Could not create firmware cache");
         }
-        List<FirmwareFile> files = new ArrayList<>();
+        try {
+            List<String> entries = extractInto(zip, temporary);
+            deleteDirectory(outDir);
+            if (!temporary.renameTo(outDir)) {
+                throw new IOException("Could not finish extracting firmware");
+            }
+            List<FirmwareFile> files = new ArrayList<>();
+            for (int i = 0; i < entries.size(); i++) {
+                String displayName = new File(entries.get(i)).getName();
+                File file = new File(outDir, i + "-" + displayName);
+                files.add(new FirmwareFile(displayName, entries.get(i), file, file.length()));
+            }
+            return files;
+        } finally {
+            deleteDirectory(temporary);
+        }
+    }
+
+    private static List<String> extractInto(File zip, File outDir) throws IOException {
+        List<String> entries = new ArrayList<>();
         try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new java.io.FileInputStream(zip)))) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
@@ -198,7 +242,7 @@ public final class GitHubActionsClient {
                     continue;
                 }
                 String displayName = new File(entry.getName()).getName();
-                String safeName = files.size() + "-" + displayName;
+                String safeName = entries.size() + "-" + displayName;
                 File out = new File(outDir, safeName);
                 try (FileOutputStream file = new FileOutputStream(out)) {
                     byte[] buffer = new byte[8192];
@@ -207,10 +251,28 @@ public final class GitHubActionsClient {
                         file.write(buffer, 0, read);
                     }
                 }
-                files.add(new FirmwareFile(displayName, entry.getName(), out, out.length()));
+                entries.add(entry.getName());
             }
         }
-        return files;
+        return entries;
+    }
+
+    /**
+     * Older versions extracted straight into "firmware-ID" and could leave cut-off files there,
+     * so complete extractions use a different name and the old directories are never read.
+     */
+    private static File extractedDirectory(File cacheDir, long artifactId) {
+        return new File(cacheDir, "extracted-" + artifactId);
+    }
+
+    private static void deleteDirectory(File directory) {
+        File[] files = directory.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                file.delete();
+            }
+        }
+        directory.delete();
     }
 
     private List<FirmwareFile> readCachedFirmwareFiles(File cacheDir, FirmwareBuild build) {
@@ -218,12 +280,13 @@ public final class GitHubActionsClient {
     }
 
     private List<FirmwareFile> readCachedFirmwareFiles(File cacheDir, long artifactId) {
-        File outDir = new File(cacheDir, "firmware-" + artifactId);
+        File outDir = extractedDirectory(cacheDir, artifactId);
         List<FirmwareFile> files = new ArrayList<>();
         File[] cached = outDir.listFiles();
         if (cached == null) {
             return files;
         }
+        Arrays.sort(cached, (a, b) -> Integer.compare(entryIndex(a.getName()), entryIndex(b.getName())));
         for (File file : cached) {
             if (!file.isFile() || !isFirmwareName(file.getName())) {
                 continue;
@@ -236,6 +299,14 @@ public final class GitHubActionsClient {
             files.add(new FirmwareFile(displayName, displayName, file, file.length()));
         }
         return files;
+    }
+
+    private static int entryIndex(String name) {
+        try {
+            return Integer.parseInt(name.substring(0, Math.max(0, name.indexOf('-'))));
+        } catch (NumberFormatException e) {
+            return Integer.MAX_VALUE;
+        }
     }
 
     private static String inferFirmwareExtension(String name) {

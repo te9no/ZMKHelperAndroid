@@ -3,7 +3,7 @@ import type { Build } from "./types";
 const DB_NAME = "zmk-helper-web";
 const DB_VERSION = 1;
 const BLOBS = "artifact-blobs";
-const BUILDS_TTL = 30 * 60 * 1000;
+const MAX_ARTIFACTS = 20;
 
 interface BuildCacheEntry {
   savedAt: number;
@@ -23,16 +23,19 @@ function openDb(): Promise<IDBDatabase> {
 
 export function saveBuilds(key: string, builds: Build[]): void {
   const entry: BuildCacheEntry = { savedAt: Date.now(), builds };
-  localStorage.setItem(`builds:${key}`, JSON.stringify(entry));
+  try {
+    localStorage.setItem(`builds:${key}`, JSON.stringify(entry));
+  } catch {
+    // A full or unavailable cache must not hide builds that were already fetched.
+  }
 }
 
-export function loadBuilds(key: string, allowStale = false): Build[] {
+export function loadBuilds(key: string): Build[] {
   try {
     const raw = localStorage.getItem(`builds:${key}`);
     if (!raw) return [];
     const entry = JSON.parse(raw) as BuildCacheEntry;
-    if (!allowStale && Date.now() - entry.savedAt > BUILDS_TTL) return [];
-    return entry.builds;
+    return Array.isArray(entry.builds) ? entry.builds : [];
   } catch {
     return [];
   }
@@ -42,11 +45,30 @@ export async function putArtifact(id: number, blob: Blob): Promise<void> {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(BLOBS, "readwrite");
-    transaction.objectStore(BLOBS).put(blob, id);
+    const store = transaction.objectStore(BLOBS);
+    store.put(blob, id);
+    // GitHub artifact ids only grow, so the smallest keys are the oldest builds.
+    const keys = store.getAllKeys();
+    keys.onsuccess = () => {
+      const ids = keys.result.filter((key) => key !== id);
+      for (const old of ids.slice(0, Math.max(0, ids.length - (MAX_ARTIFACTS - 1)))) store.delete(old);
+    };
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
-  });
-  db.close();
+    transaction.onabort = () => reject(transaction.error);
+  }).finally(() => db.close());
+}
+
+/** Removes downloaded artifacts and build lists, which may come from private repositories. */
+export async function clearCache(): Promise<void> {
+  for (const key of Object.keys(localStorage)) if (key.startsWith("builds:")) localStorage.removeItem(key);
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(BLOBS, "readwrite");
+    transaction.objectStore(BLOBS).clear();
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  }).finally(() => db.close());
 }
 
 export async function getArtifact(id: number): Promise<Blob | undefined> {

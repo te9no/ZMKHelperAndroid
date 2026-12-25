@@ -1,5 +1,5 @@
 import "./style.css";
-import { getArtifact, loadBuilds as loadCachedBuilds, putArtifact, saveBuilds } from "./cache";
+import { clearCache, getArtifact, loadBuilds as loadCachedBuilds, putArtifact, saveBuilds } from "./cache";
 import { extractFirmware, packageBlueboot } from "./firmware";
 import { GitHubClient, parseRepo } from "./github";
 import { deviceLogin, oauthAvailable } from "./oauth";
@@ -32,6 +32,7 @@ let status = "ローカルファイルを選ぶか、GitHub repositoryを読み�
 let usbLog = "CDC deviceを接続すると、115200 baudのログをここに表示します。";
 let usbDeviceName = "";
 const cdcConsole = new CdcConsole();
+cdcConsole.onClose = usbClosed;
 
 render();
 restoreCachedBuilds();
@@ -56,9 +57,9 @@ function render(): void {
           <label class="field"><span>リポジトリ</span><input id="repo" value="${escapeHtml(repoText)}" placeholder="owner/repository" autocomplete="off" /></label>
           <div class="source-actions">
             <label class="field grow"><span>ブランチ</span>
-              <select id="branch" ${branches.length ? "" : "disabled"}>
+              <select id="branch" ${branches.length || branch ? "" : "disabled"}>
                 <option value="">すべてのブランチ</option>
-                ${branches.map((item) => `<option ${item === branch ? "selected" : ""}>${escapeHtml(item)}</option>`).join("")}
+                ${branchOptions().map((item) => `<option ${item === branch ? "selected" : ""}>${escapeHtml(item)}</option>`).join("")}
               </select>
             </label>
             <button class="secondary align-bottom" id="load-branches" ${busy ? "disabled" : ""}>一覧を取得</button>
@@ -135,13 +136,14 @@ function bindEvents(): void {
   on("repo", "input", (event) => {
     repoText = (event.target as HTMLInputElement).value;
     localStorage.setItem("repo", repoText);
+    resetBranches();
   });
   on("branch", "change", (event) => {
     branch = (event.target as HTMLSelectElement).value;
     localStorage.setItem("branch", branch);
   });
   on("load-branches", "click", loadBranches);
-  on("load-builds", "click", () => loadBuilds(false));
+  on("load-builds", "click", loadBuilds);
   on("convert", "click", convertBlueboot);
   on("save", "click", saveFirmware);
   on("oauth-login", "click", login);
@@ -176,18 +178,39 @@ async function loadBranches(): Promise<void> {
   });
 }
 
-async function loadBuilds(force: boolean): Promise<void> {
+function branchOptions(): string[] {
+  // Keep the saved filter visible even before the branch list has been fetched.
+  return branch && !branches.includes(branch) ? [branch, ...branches] : branches;
+}
+
+function resetBranches(): void {
+  // Branch names belong to one repository. Update in place so the repository field keeps focus.
+  if (!branch && !branches.length) return;
+  branch = "";
+  branches = [];
+  localStorage.removeItem("branch");
+  const select = document.querySelector<HTMLSelectElement>("#branch");
+  if (!select) return;
+  select.querySelectorAll("option:not([value=''])").forEach((option) => option.remove());
+  select.value = "";
+  select.disabled = true;
+}
+
+async function loadBuilds(): Promise<void> {
   await run("成功したActionsビルドを読み込んでいます…", async () => {
     const repo = parseRepo(repoText);
     const key = cacheKey();
-    const cached = loadCachedBuilds(key, force);
-    if (cached.length && !force) {
+    try {
+      builds = await new GitHubClient(token).builds(repo, branch);
+    } catch (error) {
+      const cached = loadCachedBuilds(key);
+      if (!cached.length) throw error;
       listKey = key; listRepo = repo.owner + "/" + repo.repo;
       builds = cached;
-      status = `キャッシュから${builds.length} buildsを表示しました。`;
+      const reason = error instanceof Error ? error.message : String(error);
+      status = `最新の一覧を取得できないため、前回保存した${builds.length} buildsを表示しています。（${reason}）`;
       return;
     }
-    builds = await new GitHubClient(token).builds(repo, branch);
     listKey = key; listRepo = repo.owner + "/" + repo.repo;
     saveBuilds(key, builds);
     status = `${builds.length} buildsをGitHubから読み込み、キャッシュしました。`;
@@ -203,11 +226,12 @@ async function selectArtifact(event: Event): Promise<void> {
   if (!build || !artifact) return;
 
   await run(`${artifact.name}を準備しています…`, async () => {
-    let archive = await getArtifact(artifactId);
+    let archive = await getArtifact(artifactId).catch(() => undefined);
     let cached = true;
     if (!archive) {
       archive = await new GitHubClient(token).artifact(parseRepo(listRepo), artifactId);
-      await putArtifact(artifactId, archive);
+      // Saving for next time is optional; a full disk must not block this download.
+      await putArtifact(artifactId, archive).catch(() => undefined);
       cached = false;
     }
     const files = await extractFirmware(archive, artifact.name);
@@ -272,7 +296,8 @@ async function saveFirmware(): Promise<void> {
 
 async function login(): Promise<void> {
   await run("GitHubログインを開始しています…", async () => {
-    token = await deviceLogin(async (code, url) => {
+    const cancel = new AbortController();
+    const newToken = await deviceLogin(async (code, url) => {
       const dialog = document.querySelector<HTMLDialogElement>("#code-dialog")!;
       const codeButton = document.querySelector<HTMLButtonElement>("#copy-code")!;
       const link = document.querySelector<HTMLAnchorElement>("#open-github")!;
@@ -280,10 +305,13 @@ async function login(): Promise<void> {
       codeButton.onclick = () => navigator.clipboard.writeText(code);
       link.href = url;
       document.querySelector<HTMLButtonElement>("#cancel-code")!.onclick = () => dialog.close();
+      // Covers the close button and the Escape key.
+      dialog.addEventListener("close", () => cancel.abort(), { once: true });
       dialog.showModal();
       await navigator.clipboard.writeText(code).catch(() => undefined);
-    });
-    viewer = await new GitHubClient(token).viewer();
+    }, cancel.signal);
+    viewer = await new GitHubClient(newToken).viewer();
+    token = newToken;
     localStorage.setItem("github-token", token);
     localStorage.setItem("github-viewer", viewer);
     document.querySelector<HTMLDialogElement>("#code-dialog")?.close();
@@ -304,18 +332,32 @@ async function saveToken(): Promise<void> {
   });
 }
 
-function logout(): void {
+async function logout(): Promise<void> {
   token = "";
   viewer = "";
   localStorage.removeItem("github-token");
   localStorage.removeItem("github-viewer");
-  status = "GitHub tokenを削除しました。";
+  builds = [];
+  firmwareFiles = [];
+  selectedBuild = undefined;
+  selectedArtifact = undefined;
+  selectedFirmware = undefined;
+  try {
+    await clearCache();
+    status = "GitHub tokenと、保存していたビルド・Artifactを削除しました。";
+  } catch {
+    status = "GitHub tokenを削除しました。保存済みArtifactは削除できませんでした。ブラウザのサイトデータから削除してください。";
+  }
   render();
 }
 
 async function connectCdc(): Promise<void> {
   await run("CDC deviceを選択してください…", async () => {
-    usbDeviceName = await cdcConsole.connect(115200, appendUsbLog);
+    try {
+      usbDeviceName = await cdcConsole.connect(115200, appendUsbLog);
+    } finally {
+      if (!cdcConsole.connected) usbDeviceName = "";
+    }
     usbLog += `\n[connected: ${usbDeviceName} @ 115200 baud]\n`;
     status = `${usbDeviceName}のCDC debug consoleへ接続しました。`;
   });
@@ -323,8 +365,12 @@ async function connectCdc(): Promise<void> {
 
 async function triggerCdc(): Promise<void> {
   await run("1200 baudで起動するCDC deviceを選択してください…", async () => {
-    const name = await cdcConsole.triggerBootloader();
-    usbDeviceName = "";
+    let name = "";
+    try {
+      name = await cdcConsole.triggerBootloader();
+    } finally {
+      if (!cdcConsole.connected) usbDeviceName = "";
+    }
     usbLog += `\n[1200 baud bootloader trigger sent: ${name}]\n`;
     status = `${name}へ1200 baud triggerを送信しました。ブートローダードライブが表示されたらUF2を保存してください。`;
   });
@@ -336,6 +382,14 @@ async function disconnectCdc(): Promise<void> {
   usbLog += "\n[disconnected]\n";
   status = "CDC deviceを切断しました。";
   render();
+}
+
+function usbClosed(): void {
+  // Patch the panel only: a full render would discard text being typed elsewhere.
+  usbDeviceName = "";
+  const label = document.querySelector<HTMLElement>(".usb-device");
+  if (label) label.textContent = "NO CDC DEVICE";
+  document.querySelector<HTMLButtonElement>("#disconnect-cdc")?.toggleAttribute("disabled", true);
 }
 
 function clearCdc(): void {
@@ -371,7 +425,7 @@ async function run(message: string, action: () => Promise<void>): Promise<void> 
 function restoreCachedBuilds(): void {
   try {
     listKey = cacheKey(); listRepo = repoText;
-    builds = loadCachedBuilds(listKey, true);
+    builds = loadCachedBuilds(listKey);
     if (builds.length) {
       status = `前回の${builds.length} buildsをキャッシュから復元しました。`;
       render();
